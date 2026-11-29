@@ -116,6 +116,36 @@ function addDays(date: Date, days: number): Date {
   return new Date(date.getTime() + days * 24 * 60 * 60 * 1000);
 }
 
+function subtractMonthsUtc(date: Date, months: number): Date {
+  const d = new Date(date.getTime());
+  d.setUTCMonth(d.getUTCMonth() - months);
+  return addDays(d, 1);
+}
+
+function resolveEndTimeIso(
+  startTime: string,
+  endTime: string | undefined,
+  fallbackDurationMs: number,
+): { endTimeIso: string } | { error: string } {
+  const startMs = Date.parse(startTime);
+  if (Number.isNaN(startMs)) {
+    return { error: "Invalid startTime timestamp." };
+  }
+
+  if (endTime !== undefined) {
+    const endMs = Date.parse(endTime);
+    if (Number.isNaN(endMs)) {
+      return { error: "Invalid endTime timestamp." };
+    }
+    if (endMs <= startMs) {
+      return { error: "endTime must be strictly later than startTime." };
+    }
+    return { endTimeIso: new Date(endMs).toISOString() };
+  }
+
+  return { endTimeIso: new Date(startMs + fallbackDurationMs).toISOString() };
+}
+
 function toCivilDateTime(date: Date) {
   return {
     date: {
@@ -207,11 +237,51 @@ function renderConsentPage(details: ConsentDescription, handle: string): string 
 </html>`;
 }
 
+async function getValidGoogleAccessToken(props: UserProps, env: Env): Promise<string> {
+  const bufferMs = 60_000;
+  if (props.accessToken && Date.now() + bufferMs < props.expiresAt) {
+    return props.accessToken;
+  }
+
+  if (!props.refreshToken) {
+    return props.accessToken;
+  }
+
+  const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: env.GOOGLE_CLIENT_ID,
+      client_secret: env.GOOGLE_CLIENT_SECRET,
+      refresh_token: props.refreshToken,
+      grant_type: "refresh_token",
+    }),
+  });
+
+  if (!tokenResp.ok) {
+    return props.accessToken;
+  }
+
+  const refreshed = (await tokenResp.json()) as {
+    access_token?: string;
+    expires_in?: number;
+  };
+
+  if (refreshed.access_token) {
+    props.accessToken = refreshed.access_token;
+    props.expiresAt = Date.now() + (refreshed.expires_in ?? 3600) * 1000;
+  }
+
+  return props.accessToken;
+}
+
 async function healthFetch(
-  accessToken: string,
+  props: UserProps,
+  env: Env,
   path: string,
   init?: RequestInit,
 ): Promise<Record<string, unknown>> {
+  const accessToken = await getValidGoogleAccessToken(props, env);
   const resp = await fetch(`${GOOGLE_HEALTH_BASE}${path}`, {
     ...init,
     headers: {
@@ -235,7 +305,8 @@ async function healthFetch(
 }
 
 async function fetchDailyRollupChunked(
-  accessToken: string,
+  props: UserProps,
+  env: Env,
   dataType: string,
   startDateStr: string,
   endDateStr: string,
@@ -269,7 +340,8 @@ async function fetchDailyRollupChunked(
     };
 
     const res = await healthFetch(
-      accessToken,
+      props,
+      env,
       `/dataTypes/${encodeURIComponent(dataType)}/dataPoints:dailyRollUp`,
       { method: "POST", body: JSON.stringify(body) },
     );
@@ -285,7 +357,8 @@ async function fetchDailyRollupChunked(
 }
 
 async function fetchReconcilePaginated(
-  accessToken: string,
+  props: UserProps,
+  env: Env,
   dataType: string,
   filter: string,
   pageSize = 200,
@@ -303,7 +376,8 @@ async function fetchReconcilePaginated(
     if (pageToken) params.set("pageToken", pageToken);
 
     const res = await healthFetch(
-      accessToken,
+      props,
+      env,
       `/dataTypes/${encodeURIComponent(dataType)}/dataPoints:reconcile?${params.toString()}`,
     );
 
@@ -384,7 +458,7 @@ function summarizeDailyMetric(
 function createHealthMcpServer(props: UserProps, env: Env): McpServer {
   const server = new McpServer({
     name: "my-health-mcp",
-    version: "2.1.0",
+    version: "2.1.1",
   });
 
   const goalsKey = `goals:${props.email}`;
@@ -473,7 +547,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
       const goals: HealthGoals = rawGoals ? (JSON.parse(rawGoals) as HealthGoals) : {};
 
       const endDt = endDate ? parseYmd(endDate) : parseYmd(formatYmd(new Date()));
-      const startDt = addDays(endDt, -(months * 30 - 1));
+      const startDt = subtractMonthsUtc(endDt, months);
       const startStr = formatYmd(startDt);
       const endStr = formatYmd(endDt);
 
@@ -490,7 +564,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
       const adherence: Record<string, unknown> = {};
 
       if (metrics.includes("steps")) {
-        const res = await fetchDailyRollupChunked(props.accessToken, "steps", startStr, endStr);
+        const res = await fetchDailyRollupChunked(props, env, "steps", startStr, endStr);
         const daily = new Map<string, number>();
         for (const pt of res.dataPoints) {
           const ymd = civilDateToYmd(pt.civilStartTime as { date?: { year?: number; month?: number; day?: number } });
@@ -507,7 +581,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
       }
 
       if (metrics.includes("active_zone_minutes")) {
-        const res = await fetchDailyRollupChunked(props.accessToken, "active-zone-minutes", startStr, endStr);
+        const res = await fetchDailyRollupChunked(props, env, "active-zone-minutes", startStr, endStr);
         const daily = new Map<string, number>();
         for (const pt of res.dataPoints) {
           const ymd = civilDateToYmd(pt.civilStartTime as { date?: { year?: number; month?: number; day?: number } });
@@ -527,7 +601,8 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
         const startIso = `${startStr}T00:00:00Z`;
         const endIso = `${formatYmd(addDays(endDt, 1))}T00:00:00Z`;
         const exRes = await fetchReconcilePaginated(
-          props.accessToken,
+          props,
+          env,
           "exercise",
           `exercise.interval.start_time >= "${startIso}" AND exercise.interval.start_time < "${endIso}"`,
           25,
@@ -569,7 +644,8 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
         const startIso = `${startStr}T00:00:00Z`;
         const endIso = `${formatYmd(addDays(endDt, 1))}T00:00:00Z`;
         const slRes = await fetchReconcilePaginated(
-          props.accessToken,
+          props,
+          env,
           "sleep",
           `sleep.interval.end_time >= "${startIso}" AND sleep.interval.end_time < "${endIso}"`,
           25,
@@ -634,7 +710,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
       const entries = await Promise.all(
         dataTypes.map(async (dt) => [
           dt,
-          await fetchDailyRollupChunked(props.accessToken, dt, startDate, endDate, dataSourceFamily),
+          await fetchDailyRollupChunked(props, env, dt, startDate, endDate, dataSourceFamily),
         ]),
       );
       return {
@@ -663,27 +739,33 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
       const q = (filter: string) => `?pageSize=100&filter=${encodeURIComponent(filter)}`;
       const [rhr, hrv, spo2, respRate, skinTemp, vo2] = await Promise.all([
         healthFetch(
-          props.accessToken,
+          props,
+          env,
           `/dataTypes/daily-resting-heart-rate/dataPoints:reconcile${q(`daily_resting_heart_rate.date >= "${startDate}" AND daily_resting_heart_rate.date <= "${endDate}"`)}`,
         ),
         healthFetch(
-          props.accessToken,
+          props,
+          env,
           `/dataTypes/daily-heart-rate-variability/dataPoints:reconcile${q(`daily_heart_rate_variability.date >= "${startDate}" AND daily_heart_rate_variability.date <= "${endDate}"`)}`,
         ),
         healthFetch(
-          props.accessToken,
+          props,
+          env,
           `/dataTypes/daily-oxygen-saturation/dataPoints:reconcile${q(`daily_oxygen_saturation.date >= "${startDate}" AND daily_oxygen_saturation.date <= "${endDate}"`)}`,
         ),
         healthFetch(
-          props.accessToken,
+          props,
+          env,
           `/dataTypes/daily-respiratory-rate/dataPoints:reconcile${q(`daily_respiratory_rate.date >= "${startDate}" AND daily_respiratory_rate.date <= "${endDate}"`)}`,
         ),
         healthFetch(
-          props.accessToken,
+          props,
+          env,
           `/dataTypes/daily-sleep-temperature-derivations/dataPoints:reconcile${q(`daily_sleep_temperature_derivations.date >= "${startDate}" AND daily_sleep_temperature_derivations.date <= "${endDate}"`)}`,
         ),
         healthFetch(
-          props.accessToken,
+          props,
+          env,
           `/dataTypes/daily-vo2-max/dataPoints:reconcile${q(`daily_vo2_max.date >= "${startDate}" AND daily_vo2_max.date <= "${endDate}"`)}`,
         ),
       ]);
@@ -717,7 +799,8 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
       const endIso = new Date().toISOString();
       const startIso = addDays(new Date(), -days).toISOString();
       const data = await fetchReconcilePaginated(
-        props.accessToken,
+        props,
+        env,
         "sleep",
         `sleep.interval.end_time >= "${startIso}" AND sleep.interval.end_time < "${endIso}"`,
         25,
@@ -744,12 +827,17 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
       const blocked = writesDisabledResponse(env);
       if (blocked) return blocked;
 
+      const checked = resolveEndTimeIso(startTime, endTime, 60 * 60 * 1000);
+      if ("error" in checked) {
+        return { content: [{ type: "text", text: JSON.stringify({ error: checked.error }) }] };
+      }
+
       const body = {
         sleep: {
           interval: {
             startTime,
             startUtcOffset: utcOffset,
-            endTime,
+            endTime: checked.endTimeIso,
             endUtcOffset: utcOffset,
           },
           type: "CLASSIC",
@@ -759,7 +847,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
           },
         },
       };
-      const result = await healthFetch(props.accessToken, "/dataTypes/sleep/dataPoints", {
+      const result = await healthFetch(props, env, "/dataTypes/sleep/dataPoints", {
         method: "POST",
         body: JSON.stringify(body),
       });
@@ -781,7 +869,8 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
       const endIso = new Date().toISOString();
       const startIso = addDays(new Date(), -days).toISOString();
       const data = await fetchReconcilePaginated(
-        props.accessToken,
+        props,
+        env,
         "exercise",
         `exercise.interval.start_time >= "${startIso}" AND exercise.interval.start_time < "${endIso}"`,
         25,
@@ -811,15 +900,25 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
       const blocked = writesDisabledResponse(env);
       if (blocked) return blocked;
 
+      const checked = resolveEndTimeIso(startTime, endTime, 30 * 60 * 1000);
+      if ("error" in checked) {
+        return { content: [{ type: "text", text: JSON.stringify({ error: checked.error }) }] };
+      }
+
       const body = {
         exercise: {
-          interval: { startTime, startUtcOffset: utcOffset, endTime, endUtcOffset: utcOffset },
+          interval: {
+            startTime,
+            startUtcOffset: utcOffset,
+            endTime: checked.endTimeIso,
+            endUtcOffset: utcOffset,
+          },
           exerciseType,
           displayName,
           ...(notes ? { notes } : {}),
         },
       };
-      const result = await healthFetch(props.accessToken, "/dataTypes/exercise/dataPoints", {
+      const result = await healthFetch(props, env, "/dataTypes/exercise/dataPoints", {
         method: "POST",
         body: JSON.stringify(body),
       });
@@ -842,14 +941,16 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
       const startIso = addDays(new Date(), -days).toISOString();
       const [nutrition, hydration] = await Promise.all([
         fetchReconcilePaginated(
-          props.accessToken,
+          props,
+          env,
           "nutrition-log",
           `nutrition_log.interval.start_time >= "${startIso}" AND nutrition_log.interval.start_time < "${endIso}"`,
           100,
           2,
         ),
         fetchReconcilePaginated(
-          props.accessToken,
+          props,
+          env,
           "hydration-log",
           `hydration_log.interval.start_time >= "${startIso}" AND hydration_log.interval.start_time < "${endIso}"`,
           100,
@@ -872,13 +973,32 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
         carbsGrams: z.number().min(0).optional().describe("Total carbohydrates in grams."),
         fatGrams: z.number().min(0).optional().describe("Total fat in grams."),
         startTime: z.string().describe("UTC ISO-8601 timestamp when eaten."),
+        endTime: z
+          .string()
+          .optional()
+          .describe("Optional UTC ISO-8601 end timestamp (defaults to 30 minutes after startTime)."),
         utcOffset: z.string().default("+19800s").describe('Local UTC offset in seconds (e.g. "+19800s" for IST).'),
       },
       annotations: APPEND_WRITE_ANNOTATIONS,
     },
-    async ({ foodDisplayName, mealType, calories, proteinGrams, carbsGrams, fatGrams, startTime, utcOffset }) => {
+    async ({
+      foodDisplayName,
+      mealType,
+      calories,
+      proteinGrams,
+      carbsGrams,
+      fatGrams,
+      startTime,
+      endTime,
+      utcOffset,
+    }) => {
       const blocked = writesDisabledResponse(env);
       if (blocked) return blocked;
+
+      const checked = resolveEndTimeIso(startTime, endTime, 30 * 60 * 1000);
+      if ("error" in checked) {
+        return { content: [{ type: "text", text: JSON.stringify({ error: checked.error }) }] };
+      }
 
       const nutrients =
         proteinGrams !== undefined
@@ -886,7 +1006,12 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
           : undefined;
       const body = {
         nutritionLog: {
-          interval: { startTime, startUtcOffset: utcOffset, endTime: startTime, endUtcOffset: utcOffset },
+          interval: {
+            startTime,
+            startUtcOffset: utcOffset,
+            endTime: checked.endTimeIso,
+            endUtcOffset: utcOffset,
+          },
           foodDisplayName,
           mealType,
           energy: { kcal: calories },
@@ -895,7 +1020,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
           ...(nutrients ? { nutrients } : {}),
         },
       };
-      const result = await healthFetch(props.accessToken, "/dataTypes/nutrition-log/dataPoints", {
+      const result = await healthFetch(props, env, "/dataTypes/nutrition-log/dataPoints", {
         method: "POST",
         body: JSON.stringify(body),
       });
@@ -910,21 +1035,35 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
       inputSchema: {
         milliliters: z.number().positive().describe("Fluid volume in ml (e.g. 500)."),
         startTime: z.string().describe("UTC ISO-8601 timestamp."),
+        endTime: z
+          .string()
+          .optional()
+          .describe("Optional UTC ISO-8601 end timestamp (defaults to 1 minute after startTime)."),
         utcOffset: z.string().default("+19800s"),
       },
       annotations: APPEND_WRITE_ANNOTATIONS,
     },
-    async ({ milliliters, startTime, utcOffset }) => {
+    async ({ milliliters, startTime, endTime, utcOffset }) => {
       const blocked = writesDisabledResponse(env);
       if (blocked) return blocked;
 
+      const checked = resolveEndTimeIso(startTime, endTime, 60 * 1000);
+      if ("error" in checked) {
+        return { content: [{ type: "text", text: JSON.stringify({ error: checked.error }) }] };
+      }
+
       const body = {
         hydrationLog: {
-          interval: { startTime, startUtcOffset: utcOffset, endTime: startTime, endUtcOffset: utcOffset },
+          interval: {
+            startTime,
+            startUtcOffset: utcOffset,
+            endTime: checked.endTimeIso,
+            endUtcOffset: utcOffset,
+          },
           volume: { milliliters },
         },
       };
-      const result = await healthFetch(props.accessToken, "/dataTypes/hydration-log/dataPoints", {
+      const result = await healthFetch(props, env, "/dataTypes/hydration-log/dataPoints", {
         method: "POST",
         body: JSON.stringify(body),
       });
@@ -947,20 +1086,22 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
       const startIso = addDays(new Date(), -days).toISOString();
       const [weight, bodyFat, height] = await Promise.all([
         fetchReconcilePaginated(
-          props.accessToken,
+          props,
+          env,
           "weight",
           `weight.sample_time.physical_time >= "${startIso}" AND weight.sample_time.physical_time < "${endIso}"`,
           100,
           2,
         ),
         fetchReconcilePaginated(
-          props.accessToken,
+          props,
+          env,
           "body-fat",
           `body_fat.sample_time.physical_time >= "${startIso}" AND body_fat.sample_time.physical_time < "${endIso}"`,
           100,
           2,
         ),
-        healthFetch(props.accessToken, "/dataTypes/height/dataPoints:reconcile?pageSize=5"),
+        healthFetch(props, env, "/dataTypes/height/dataPoints:reconcile?pageSize=5"),
       ]);
       return { content: [{ type: "text", text: JSON.stringify({ weight, bodyFat, height }, null, 2) }] };
     },
@@ -984,7 +1125,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
 
       const results: Record<string, unknown> = {};
       if (weightKg !== undefined) {
-        results.weight = await healthFetch(props.accessToken, "/dataTypes/weight/dataPoints", {
+        results.weight = await healthFetch(props, env, "/dataTypes/weight/dataPoints", {
           method: "POST",
           body: JSON.stringify({
             weight: {
@@ -995,7 +1136,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
         });
       }
       if (bodyFatPct !== undefined) {
-        results.bodyFat = await healthFetch(props.accessToken, "/dataTypes/body-fat/dataPoints", {
+        results.bodyFat = await healthFetch(props, env, "/dataTypes/body-fat/dataPoints", {
           method: "POST",
           body: JSON.stringify({
             bodyFat: {
@@ -1025,7 +1166,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
         utcOffset: z.string().default("+19800s").describe('Local UTC offset in seconds (e.g. "+19800s" for IST).'),
         // Interval fields (exercise, sleep, nutrition-log, hydration-log)
         startTime: z.string().optional().describe("UTC ISO-8601 start time (required for exercise, sleep, nutrition-log, hydration-log)."),
-        endTime: z.string().optional().describe("UTC ISO-8601 end time (required for exercise and sleep)."),
+        endTime: z.string().optional().describe("UTC ISO-8601 end time (required for exercise and sleep; optional for nutrition-log and hydration-log)."),
         // Exercise fields
         exerciseType: z.string().optional().describe("ExerciseType enum (required for exercise)."),
         displayName: z.string().optional().describe("Workout display name (required for exercise)."),
@@ -1083,6 +1224,11 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
           };
         }
 
+        const checked = resolveEndTimeIso(args.startTime, args.endTime, 30 * 60 * 1000);
+        if ("error" in checked) {
+          return { content: [{ type: "text", text: JSON.stringify({ error: checked.error }) }] };
+        }
+
         const nutrients =
           args.proteinGrams !== undefined
             ? [{ nutrient: "PROTEIN", quantity: { grams: args.proteinGrams } }]
@@ -1092,7 +1238,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
             interval: {
               startTime: args.startTime,
               startUtcOffset: args.utcOffset,
-              endTime: args.startTime,
+              endTime: checked.endTimeIso,
               endUtcOffset: args.utcOffset,
             },
             foodDisplayName: args.foodDisplayName,
@@ -1105,7 +1251,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
         };
 
         // Safety: create the replacement meal first so we never lose data if creation fails
-        const created = await healthFetch(props.accessToken, "/dataTypes/nutrition-log/dataPoints", {
+        const created = await healthFetch(props, env, "/dataTypes/nutrition-log/dataPoints", {
           method: "POST",
           body: JSON.stringify(replacementBody),
         });
@@ -1120,7 +1266,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
           };
         }
 
-        const deleted = await healthFetch(props.accessToken, "/dataTypes/nutrition-log/dataPoints:batchDelete", {
+        const deleted = await healthFetch(props, env, "/dataTypes/nutrition-log/dataPoints:batchDelete", {
           method: "POST",
           body: JSON.stringify({ names: [fullResourceName] }),
         });
@@ -1143,13 +1289,17 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
             content: [{ type: "text", text: JSON.stringify({ error: "exercise update requires startTime, endTime, exerciseType, and displayName." }) }],
           };
         }
+        const checked = resolveEndTimeIso(args.startTime, args.endTime, 30 * 60 * 1000);
+        if ("error" in checked) {
+          return { content: [{ type: "text", text: JSON.stringify({ error: checked.error }) }] };
+        }
         patchBody = {
           name: fullResourceName,
           exercise: {
             interval: {
               startTime: args.startTime,
               startUtcOffset: args.utcOffset,
-              endTime: args.endTime,
+              endTime: checked.endTimeIso,
               endUtcOffset: args.utcOffset,
             },
             exerciseType: args.exerciseType,
@@ -1163,13 +1313,17 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
             content: [{ type: "text", text: JSON.stringify({ error: "sleep update requires startTime and endTime." }) }],
           };
         }
+        const checked = resolveEndTimeIso(args.startTime, args.endTime, 60 * 60 * 1000);
+        if ("error" in checked) {
+          return { content: [{ type: "text", text: JSON.stringify({ error: checked.error }) }] };
+        }
         patchBody = {
           name: fullResourceName,
           sleep: {
             interval: {
               startTime: args.startTime,
               startUtcOffset: args.utcOffset,
-              endTime: args.endTime,
+              endTime: checked.endTimeIso,
               endUtcOffset: args.utcOffset,
             },
             type: "CLASSIC",
@@ -1185,13 +1339,17 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
             content: [{ type: "text", text: JSON.stringify({ error: "hydration-log update requires startTime and milliliters." }) }],
           };
         }
+        const checked = resolveEndTimeIso(args.startTime, args.endTime, 60 * 1000);
+        if ("error" in checked) {
+          return { content: [{ type: "text", text: JSON.stringify({ error: checked.error }) }] };
+        }
         patchBody = {
           name: fullResourceName,
           hydrationLog: {
             interval: {
               startTime: args.startTime,
               startUtcOffset: args.utcOffset,
-              endTime: args.startTime,
+              endTime: checked.endTimeIso,
               endUtcOffset: args.utcOffset,
             },
             volume: { milliliters: args.milliliters },
@@ -1225,7 +1383,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
         };
       }
 
-      const result = await healthFetch(props.accessToken, resourcePath, {
+      const result = await healthFetch(props, env, resourcePath, {
         method: "PATCH",
         body: JSON.stringify(patchBody),
       });
@@ -1244,9 +1402,9 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
     },
     async () => {
       const [pairedDevices, profile, settings] = await Promise.all([
-        healthFetch(props.accessToken, "/pairedDevices?pageSize=20"),
-        healthFetch(props.accessToken, "/profile"),
-        healthFetch(props.accessToken, "/settings"),
+        healthFetch(props, env, "/pairedDevices?pageSize=20"),
+        healthFetch(props, env, "/profile"),
+        healthFetch(props, env, "/settings"),
       ]);
       return {
         content: [{ type: "text", text: JSON.stringify({ pairedDevices, profile, settings }, null, 2) }],
@@ -1277,7 +1435,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
             content: [{ type: "text", text: JSON.stringify({ error: "startDate and endDate are required for dailyRollUp." }) }],
           };
         }
-        const rolled = await fetchDailyRollupChunked(props.accessToken, dataType, startDate, endDate);
+        const rolled = await fetchDailyRollupChunked(props, env, dataType, startDate, endDate);
         return { content: [{ type: "text", text: JSON.stringify(rolled, null, 2) }] };
       }
 
@@ -1289,7 +1447,7 @@ function createHealthMcpServer(props: UserProps, env: Env): McpServer {
         method === "list"
           ? `/dataTypes/${encodeURIComponent(dataType)}/dataPoints?${params.toString()}`
           : `/dataTypes/${encodeURIComponent(dataType)}/dataPoints:reconcile?${params.toString()}`;
-      const data = await healthFetch(props.accessToken, endpoint);
+      const data = await healthFetch(props, env, endpoint);
       return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
     },
   );
@@ -1320,7 +1478,7 @@ const defaultHandler = {
     if (url.pathname === "/" && request.method === "GET") {
       return Response.json({
         name: "my-health-mcp",
-        version: "2.1.0",
+        version: "2.1.1",
         status: "ok",
         writesEnabled: (env.ALLOW_WRITES ?? "true").trim().toLowerCase() !== "false",
         mcpEndpoint: `${url.origin}/mcp`,

@@ -6,8 +6,7 @@
   "compatibility_flags": ["global_fetch_strictly_public"],
   "kv_namespaces": [
     {
-      "binding": "OAUTH_KV",
-      "id": "50a1b1511e734aada1d371218a97177d"
+      "binding": "OAUTH_KV"
     }
   ]
 }
